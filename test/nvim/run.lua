@@ -484,7 +484,13 @@ test(':CljJackIn deps starts a JVM nREPL with cider-nrepl (needs Maven Central)'
       table.concat(vim.tbl_filter(function(l) return l ~= '' end, out), '\n')
     ))
   end
-  eq('"Hello, Clojure!"', conjure_eval(buf, '(do (require (quote app.core)) (app.core/greet "clojure"))', 120000))
+  -- Conjure has already evaluated the buffer's `ns` form, which marks app.core
+  -- as loaded, so a plain require would not load the file: reload it, as
+  -- ,ef / ,eb would, then call into it.
+  eq('nil', conjure_eval(buf, "(require 'app.core :reload)", 120000))
+  eq('"Hello, Clojure!"', conjure_eval(buf, '(app.core/greet "clojure")', 30000))
+  -- cider-nrepl middleware is active (Conjure uses it for docs, completion, tests).
+  eq('true', conjure_eval(buf, "(boolean (find-ns 'cider.nrepl))", 30000))
   vim.cmd('CljJackOut')
   wait_for(30000, function()
     return jackin.state.job == nil

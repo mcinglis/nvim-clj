@@ -40,6 +40,7 @@ case "\$1 \${2:-}" in
     exit \${FAKE_IMAGE_PRESENT:-0} ;;
   "pull "*) exit \${FAKE_PULL_STATUS:-0} ;;
   "build "*) exit 0 ;;
+  "--version "*) echo "\${FAKE_VERSION:-$engine version 0.0.0}"; exit 0 ;;
   "info "*) echo "\${FAKE_INFO:-[\"name=seccomp,profile=builtin\"]}"; exit 0 ;;
 esac
 exit 0
@@ -77,6 +78,10 @@ expect_has "--print shows a docker run with uid mapping, same-path mount and wor
   "docker run --rm -i" "--user $uid:$gid" "-v $PROJECT:$PROJECT" "-w $PROJECT/src"
 expect_has "from a checkout: local image, checkout config mounted live (read-write)" \
   "nvim-clj:local" "-v $REPO/config:/opt/nvim-clj/config "
+
+run "$PROJECT" --print
+expect_has "disables SELinux label separation (bind mounts readable on Fedora/Silverblue)" \
+  "--security-opt label=disable" "-e HOME=/home/nvim-clj"
 
 if [ "$(uname -s)" = Linux ]; then
   run "$PROJECT" --print
@@ -146,6 +151,15 @@ else
   if has "podman run" && has "--userns=keep-id" && ! has "--user "; then ok "podman uses --userns=keep-id"; else not_ok "podman uses --userns=keep-id" "$OUT"; fi
 fi
 
+if [ "$uid" != 0 ]; then
+  FAKE_VERSION="podman version 5.6.2" run "$PROJECT" --print
+  if has "docker run" && has "--userns=keep-id" && ! has "--user "; then
+    ok "podman installed as docker (podman-docker) is treated as podman"
+  else
+    not_ok "podman installed as docker (podman-docker) is treated as podman" "$OUT"
+  fi
+fi
+
 NVIM_CLJ_IMAGE=example/nvim-clj:dev run "$PROJECT" --print
 if [ "$STATUS" -eq 0 ] && has "example/nvim-clj:dev" && ! has "/opt/nvim-clj/config"; then
   ok "NVIM_CLJ_IMAGE selects the image, without the checkout config mount"
@@ -166,6 +180,17 @@ if [ "$STATUS" -eq 0 ] && ! has "-v /etc:/etc" && ! has "-v $HOME:$HOME" && has 
   ok "never mounts /etc or \$HOME for files given on the command line"
 else
   not_ok "never mounts /etc or \$HOME for files given on the command line" "$OUT"
+fi
+
+# Fedora Silverblue: HOME is /home/you, a symlink to /var/home/you.
+mkdir -p "$T/var/home/me"
+ln -s "$T/var/home" "$T/symhome"
+echo '(ns x)' > "$T/var/home/me/x.clj"
+OUT=$(cd "$PROJECT" && HOME="$T/symhome/me" PATH="$FAKEBIN:$PATH" "$LAUNCHER" --print "$T/symhome/me/x.clj" 2>&1); STATUS=$?
+if [ "$STATUS" -eq 0 ] && ! has "-v $T/var/home/me:$T/var/home/me" && has "not mounting $T/var/home/me"; then
+  ok "never mounts \$HOME when it is a symlink (Silverblue /home -> /var/home)"
+else
+  not_ok "never mounts \$HOME when it is a symlink (Silverblue /home -> /var/home)" "$OUT"
 fi
 
 NVIM_CLJ_MOUNT="$PROJECT/src" run "$PROJECT" --print

@@ -237,6 +237,12 @@ if [ -z "$ENGINE" ]; then
   fi
 fi
 command -v "$ENGINE" >/dev/null 2>&1 || die "$ENGINE not found"
+# Podman can also be installed as `docker` (podman-docker), so ask it.
+ENGINE_KIND=docker
+case "${ENGINE##*/}" in
+  *podman*) ENGINE_KIND=podman ;;
+  *) if "$ENGINE" --version 2>/dev/null | grep -qi podman; then ENGINE_KIND=podman; fi ;;
+esac
 
 ########################################################################
 # Local image (checkout): rebuilt when the files that go into it change
@@ -283,12 +289,19 @@ fi
 ########################################################################
 RUN=(run --rm -i)
 if [ -t 0 ] && [ -t 1 ]; then RUN+=(-t); fi
-RUN+=(--hostname nvim-clj)
+RUN+=(--hostname nvim-clj -e "HOME=$CONTAINER_HOME")
+
+# SELinux (Fedora, RHEL, Silverblue...) denies containers access to host
+# files that are not labelled for them, so bind mounts would be unreadable.
+# Like toolbox/distrobox, turn off label separation for this container
+# rather than relabelling your project, caches and config (:z). A no-op
+# where SELinux is not enforcing.
+RUN+=(--security-opt label=disable)
 
 # Run as the host user so files created in the project are yours.
 uid=$(id -u); gid=$(id -g)
-case "$ENGINE" in
-  *podman*)
+case "$ENGINE_KIND" in
+  podman)
     if [ "$uid" != 0 ]; then RUN+=(--userns=keep-id); fi
     ;;
   *)
@@ -353,7 +366,8 @@ add_dir_mount() {
   local d=$1
   case "$d/" in "$root"/*) return ;; esac
   case "$mounted" in *" $d "*) return ;; esac
-  if system_path "$d" || [ "$d" = "$HOME" ]; then
+  # Compare physical paths: on Fedora Silverblue /home is a symlink to /var/home.
+  if system_path "$d" || [ "$d" = "$(cd "$HOME" 2>/dev/null && pwd -P)" ]; then
     info "not mounting $d (system or home directory); files there will not be visible"
     return
   fi
@@ -412,7 +426,7 @@ if [ -d "$user_dir" ]; then
 fi
 
 # SSH agent (private git deps). Docker Desktop on macOS exposes a fixed socket.
-if [ "$os" = Darwin ] && [ "${ENGINE##*/}" = docker ]; then
+if [ "$os" = Darwin ] && [ "$ENGINE_KIND" = docker ]; then
   RUN+=(-v /run/host-services/ssh-auth.sock:/run/ssh-agent.sock -e SSH_AUTH_SOCK=/run/ssh-agent.sock)
 elif [ -n "${SSH_AUTH_SOCK:-}" ] && [ -S "${SSH_AUTH_SOCK}" ]; then
   RUN+=(-v "$SSH_AUTH_SOCK:/run/ssh-agent.sock" -e SSH_AUTH_SOCK=/run/ssh-agent.sock)

@@ -1,0 +1,6 @@
+docker/certs/*.crt
+.nrepl-port
+.cpcache/
+.lsp/.cache/
+.clj-kondo/.cache/
+test/fixtures/**/.clj-kondo/

@@ -1,0 +1,2 @@
+{:project-specs [{:project-path "bb.edn"
+                  :classpath-cmd ["echo" "src"]}]}

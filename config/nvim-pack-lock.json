@@ -1,0 +1,24 @@
+{
+  "plugins": {
+    "conjure": {
+      "rev": "7ba01d793543c52ce7180eabaeb08b6ad9130ad6",
+      "src": "https://github.com/Olical/conjure",
+      "version": "'v4.60.0'"
+    },
+    "mini.nvim": {
+      "rev": "1345d191bb3da9c7b0e977f4387c5761f9bff68d",
+      "src": "https://github.com/nvim-mini/mini.nvim",
+      "version": "'v0.18.0'"
+    },
+    "nvim-paredit": {
+      "rev": "b6ba636874a3115d944e35746444724240568aca",
+      "src": "https://github.com/julienvincent/nvim-paredit",
+      "version": "'v1.2.0'"
+    },
+    "nvim-treesitter": {
+      "rev": "d3b72927d068ca6d30a7e2abf2eea660a14414a9",
+      "src": "https://github.com/nvim-treesitter/nvim-treesitter",
+      "version": "'d3b72927d068ca6d30a7e2abf2eea660a14414a9'"
+    }
+  }
+}

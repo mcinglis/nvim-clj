@@ -51,6 +51,11 @@ What the launcher does for you:
   directories or your whole home.
 * **Your uid.** It runs as your uid/gid (`--userns=keep-id` on Podman, nothing
   on rootless Docker), so files the editor or the REPL creates belong to you.
+* **SELinux (Fedora, Silverblue, RHEL).** It runs the container with
+  `--security-opt label=disable`, as toolbox and distrobox do. That way
+  mounted files stay readable and writable without relabelling your project,
+  caches or config with `:z`. Podman installed as `docker` (`podman-docker`)
+  is detected and treated as Podman.
 * **Shared Clojure caches.** `~/.m2`, `~/.gitlibs`, `~/.lein`, `~/.deps.clj`
   and `~/.clojure` are shared with the host, so dependencies are downloaded once.
   Set `NVIM_CLJ_SHARE_CACHES=0` to keep separate ones.

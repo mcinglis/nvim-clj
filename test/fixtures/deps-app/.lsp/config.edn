@@ -1,0 +1,4 @@
+;; Tests must not depend on Maven Central: give clojure-lsp a fixed classpath
+;; instead of letting it run `clojure -Spath`.
+{:project-specs [{:project-path "deps.edn"
+                  :classpath-cmd ["echo" "src"]}]}

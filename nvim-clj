@@ -1,0 +1,397 @@
+#!/usr/bin/env bash
+# nvim-clj - a containerized Neovim distribution for Clojure.
+#
+# Usage: nvim-clj [launcher options] [--] [nvim arguments...]
+#
+# Runs Neovim with Conjure, clojure-lsp, paredit, babashka, the Clojure CLI and
+# Leiningen from a container image, mounting the current project at the same
+# path it has on the host. Nothing to install except Docker or Podman.
+#
+# Launcher options:
+#   --shell             open a bash shell in the container
+#   --exec CMD [ARGS]   run a command in the container (e.g. --exec clojure -M:test)
+#   --doctor            print the health report (:checkhealth nvim_clj)
+#   --version           print versions of the bundled tools
+#   --pull              pull the latest image before running
+#   --build             build the image from this checkout
+#   --print             print the container command instead of running it
+#   --local             run without a container (needs Neovim >= 0.12, or
+#                       installs it); first run bootstraps plugins and tools
+#   --install [DIR]     install this launcher into DIR (default ~/.local/bin)
+#   -h, --help          show this help
+#
+# Environment:
+#   NVIM_CLJ_IMAGE         image (default ghcr.io/nvim-clj/nvim-clj:latest)
+#   NVIM_CLJ_ENGINE        docker | podman (default: first one found)
+#   NVIM_CLJ_MOUNT         project directory to mount (default: git root, else $PWD)
+#   NVIM_CLJ_NETWORK       container network (default: host on Linux, bridge elsewhere)
+#   NVIM_CLJ_PORTS         ports to publish when not on the host network ("7888 9630")
+#   NVIM_CLJ_SHARE_CACHES  1 (default): share ~/.m2, ~/.gitlibs, ~/.lein, ~/.deps.clj
+#                          with the host; 0: keep separate caches for the container
+#   NVIM_CLJ_ENV           extra environment variable names to pass through
+#   NVIM_CLJ_DOCKER_ARGS   extra arguments for `docker run` (word-split)
+#   NVIM_CLJ_USER_DIR      your overrides (default ~/.config/nvim-clj-user)
+#
+# Zero-install:  bash -c "$(curl -fsSL https://raw.githubusercontent.com/nvim-clj/nvim-clj/main/nvim-clj)" nvim-clj
+set -euo pipefail
+
+NVIM_CLJ_IMAGE=${NVIM_CLJ_IMAGE:-ghcr.io/nvim-clj/nvim-clj:latest}
+NVIM_CLJ_REPO=${NVIM_CLJ_REPO:-https://github.com/nvim-clj/nvim-clj}
+NVIM_CLJ_SCRIPT_URL=${NVIM_CLJ_SCRIPT_URL:-https://raw.githubusercontent.com/nvim-clj/nvim-clj/main/nvim-clj}
+CONTAINER_HOME=/home/nvim-clj
+
+die() { printf 'nvim-clj: %s\n' "$*" >&2; exit 1; }
+info() { printf 'nvim-clj: %s\n' "$*" >&2; }
+
+usage() {
+  if [ -n "$SELF" ] && [ -f "$SELF" ]; then
+    sed -n '2,/^set -euo/p' "$SELF" | sed '$d' | sed 's/^# \{0,1\}//'
+  else
+    echo "nvim-clj [--shell|--exec CMD|--doctor|--version|--pull|--build|--print|--local|--install] [nvim args]"
+  fi
+}
+
+# Where this script lives (empty when piped through `bash -c "$(curl ...)"`).
+SELF=""
+REPO_DIR=""
+if [ -f "${BASH_SOURCE[0]:-}" ]; then
+  src=${BASH_SOURCE[0]}
+  while [ -L "$src" ]; do
+    target=$(readlink "$src")
+    case "$target" in /*) src=$target ;; *) src=$(dirname "$src")/$target ;; esac
+  done
+  SELF=$(cd "$(dirname "$src")" && pwd -P)/$(basename "$src")
+  if [ -f "$(dirname "$SELF")/config/init.lua" ]; then
+    REPO_DIR=$(dirname "$SELF")
+  fi
+fi
+
+os=$(uname -s)
+
+########################################################################
+# Argument parsing
+########################################################################
+MODE=nvim
+LOCAL=0
+PULL=0
+PRINT=0
+INSTALL_DIR=""
+CMD_ARGS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --shell) MODE=shell; shift; CMD_ARGS=("$@"); break ;;
+    --exec) MODE='exec'; shift; CMD_ARGS=("$@"); break ;;
+    --doctor) MODE=doctor; shift ;;
+    --version) MODE=version; shift ;;
+    --pull) PULL=1; shift ;;
+    --build) MODE=build; shift ;;
+    --print) PRINT=1; shift ;;
+    --local) LOCAL=1; shift ;;
+    --install)
+      MODE=install; shift
+      if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then INSTALL_DIR=$1; shift; fi
+      ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; CMD_ARGS=("$@"); break ;;
+    *) CMD_ARGS=("$@"); break ;;
+  esac
+done
+if [ "$MODE" = exec ] && [ ${#CMD_ARGS[@]} -eq 0 ]; then
+  die "--exec needs a command"
+fi
+
+########################################################################
+# --install: put the launcher on PATH
+########################################################################
+if [ "$MODE" = install ]; then
+  dir=${INSTALL_DIR:-$HOME/.local/bin}
+  mkdir -p "$dir"
+  if [ -n "$SELF" ]; then
+    cp "$SELF" "$dir/nvim-clj.tmp"
+  else
+    curl -fsSL "$NVIM_CLJ_SCRIPT_URL" -o "$dir/nvim-clj.tmp" || die "download failed: $NVIM_CLJ_SCRIPT_URL"
+  fi
+  chmod 0755 "$dir/nvim-clj.tmp" && mv "$dir/nvim-clj.tmp" "$dir/nvim-clj"
+  info "installed $dir/nvim-clj"
+  case ":$PATH:" in *":$dir:"*) ;; *) info "note: $dir is not on your PATH" ;; esac
+  exit 0
+fi
+
+########################################################################
+# --local: no container. Same config via NVIM_APPNAME, self-bootstrapping.
+########################################################################
+version_ge_012() { # reads `nvim --version` first line
+  local v major minor
+  v=$(sed -n '1s/^NVIM v\([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
+  [ -n "$v" ] || return 1
+  major=${v% *}; minor=${v#* }
+  [ "$major" -gt 0 ] || [ "$minor" -ge 12 ]
+}
+
+run_local() {
+  local data=${XDG_DATA_HOME:-$HOME/.local/share}/nvim-clj
+  local config_home=${XDG_CONFIG_HOME:-$HOME/.config}
+  local src=$REPO_DIR
+  if [ -z "$src" ]; then
+    src=$data/src
+    if [ ! -d "$src/.git" ]; then
+      info "cloning $NVIM_CLJ_REPO into $src"
+      git clone --depth 1 "$NVIM_CLJ_REPO" "$src" >&2 || die "git clone failed"
+    fi
+  fi
+  mkdir -p "$config_home"
+  if [ -L "$config_home/nvim-clj" ] || [ -e "$config_home/nvim-clj" ]; then
+    if [ "$(cd "$config_home/nvim-clj" && pwd -P)" != "$(cd "$src/config" && pwd -P)" ]; then
+      info "using existing $config_home/nvim-clj (not linked to $src/config)"
+    fi
+  else
+    ln -s "$src/config" "$config_home/nvim-clj"
+    info "linked $config_home/nvim-clj -> $src/config"
+  fi
+
+  # Install whatever is missing (verified downloads, see versions.env).
+  local tools=$data/tools missing=""
+  export PATH="$tools/bin:$PATH"
+  if ! command -v nvim >/dev/null 2>&1 || ! nvim --version | version_ge_012; then
+    missing="$missing nvim"
+  fi
+  local t
+  for t in clojure clojure-lsp bb clj-kondo tree-sitter lein; do
+    command -v "$t" >/dev/null 2>&1 || missing="$missing $t"
+  done
+  if [ -n "$missing" ] && [ "${NVIM_CLJ_INSTALL_TOOLS:-1}" = 1 ]; then
+    info "installing into $tools:$missing"
+    "$src/scripts/install-tools.sh" --prefix "$tools" --only "${missing# }" >&2
+  fi
+  command -v java >/dev/null 2>&1 || info "warning: java not found; JVM Clojure REPLs need a JDK (babashka works without)"
+
+  export NVIM_APPNAME=nvim-clj
+  case "$MODE" in
+    doctor)
+      local report
+      report=$(mktemp)
+      nvim --headless -c 'checkhealth nvim_clj' \
+        -c "lua vim.fn.writefile(vim.api.nvim_buf_get_lines(0, 0, -1, false), '$report')" -c 'qall!' >/dev/null 2>&1 || true
+      cat "$report"
+      ! grep -q ERROR "$report"
+      return
+      ;;
+    version)
+      echo "nvim-clj (local) $src"
+      nvim --version | head -1
+      for t in clojure clojure-lsp bb clj-kondo; do
+        command -v "$t" >/dev/null 2>&1 && "$t" --version 2>/dev/null | tail -1
+      done
+      return 0
+      ;;
+    shell) exec bash ${CMD_ARGS[@]+"${CMD_ARGS[@]}"} ;;
+    exec) exec "${CMD_ARGS[@]}" ;;
+    build) die "--build does not apply to --local" ;;
+  esac
+  exec nvim ${CMD_ARGS[@]+"${CMD_ARGS[@]}"}
+}
+
+if [ "$LOCAL" = 1 ]; then
+  [ "$PRINT" = 0 ] || die "--print does not apply to --local"
+  run_local
+  exit $?
+fi
+
+########################################################################
+# Container engine
+########################################################################
+ENGINE=${NVIM_CLJ_ENGINE:-}
+if [ -z "$ENGINE" ]; then
+  if command -v docker >/dev/null 2>&1; then ENGINE=docker
+  elif command -v podman >/dev/null 2>&1; then ENGINE=podman
+  else
+    die "neither docker nor podman found. Install one, or try: nvim-clj --local"
+  fi
+fi
+command -v "$ENGINE" >/dev/null 2>&1 || die "$ENGINE not found"
+
+if [ "$MODE" = build ]; then
+  [ -n "$REPO_DIR" ] || die "--build must be run from a checkout of $NVIM_CLJ_REPO"
+  # shellcheck disable=SC2086
+  exec "$ENGINE" build -t "$NVIM_CLJ_IMAGE" ${NVIM_CLJ_BUILD_ARGS:-} "$REPO_DIR"
+fi
+
+########################################################################
+# Assemble `docker run`
+########################################################################
+RUN=(run --rm -i)
+if [ -t 0 ] && [ -t 1 ]; then RUN+=(-t); fi
+RUN+=(--hostname nvim-clj)
+
+# Run as the host user so files created in the project are yours.
+uid=$(id -u); gid=$(id -g)
+case "$ENGINE" in
+  *podman*)
+    if [ "$uid" != 0 ]; then RUN+=(--userns=keep-id); fi
+    ;;
+  *)
+    rootless=0
+    if [ "$PRINT" != 1 ] && "$ENGINE" info --format '{{json .SecurityOptions}}' 2>/dev/null | grep -q rootless; then
+      rootless=1
+    fi
+    # Rootless docker maps container root to you already.
+    if [ "$rootless" = 0 ]; then RUN+=(--user "$uid:$gid"); fi
+    ;;
+esac
+
+# Network: host networking lets Conjure reach REPLs you start on the host
+# (and host tools reach REPLs started in the editor) via .nrepl-port.
+network=${NVIM_CLJ_NETWORK:-}
+if [ -z "$network" ] && [ "$os" = Linux ]; then network=host; fi
+if [ -n "$network" ]; then RUN+=(--network "$network"); fi
+if [ "$network" != host ]; then
+  for p in ${NVIM_CLJ_PORTS:-}; do RUN+=(-p "$p:$p"); done
+fi
+
+# Project mount: same absolute path inside and outside, so paths in
+# diagnostics, stack traces and .nrepl-port mean the same thing everywhere.
+physical_pwd=$(pwd -P)
+
+# Host paths that must never be bind-mounted at the same path, because they
+# would hide the container's own system files or the nvim-clj install.
+system_path() {
+  case "$1" in
+    /|/bin|/bin/*|/boot|/boot/*|/dev|/dev/*|/etc|/etc/*|/lib|/lib/*|/lib32|/lib32/*|/lib64|/lib64/*|\
+    /proc|/proc/*|/run|/run/*|/sbin|/sbin/*|/sys|/sys/*|/usr|/usr/*|/var|/root|/home|/opt|\
+    /opt/nvim-clj|/opt/nvim-clj/*|"$CONTAINER_HOME"|"$CONTAINER_HOME"/*|/workspace)
+      return 0 ;;
+  esac
+  return 1
+}
+
+root=${NVIM_CLJ_MOUNT:-}
+if [ -z "$root" ]; then
+  root=$(git -C "$physical_pwd" rev-parse --show-toplevel 2>/dev/null || true)
+  [ -n "$root" ] || root=$physical_pwd
+fi
+root=$(cd "$root" && pwd -P)
+if system_path "$root"; then
+  die "refusing to mount $root (a system directory); cd into a project, or set NVIM_CLJ_MOUNT"
+fi
+case "$physical_pwd/" in
+  "$root"/*) ;;
+  *) die "current directory $physical_pwd is outside the mount root $root" ;;
+esac
+RUN+=(-v "$root:$root" -w "$physical_pwd")
+
+# Files given on the command line that live outside the project.
+mounted=" $root "
+add_dir_mount() {
+  local d=$1
+  case "$d/" in "$root"/*) return ;; esac
+  case "$mounted" in *" $d "*) return ;; esac
+  if system_path "$d" || [ "$d" = "$HOME" ]; then
+    info "not mounting $d (system or home directory); files there will not be visible"
+    return
+  fi
+  mounted="$mounted$d "
+  RUN+=(-v "$d:$d")
+}
+if [ "$MODE" = nvim ]; then
+  for a in ${CMD_ARGS[@]+"${CMD_ARGS[@]}"}; do
+    case "$a" in -*|+*) continue ;; esac
+    if [ -e "$a" ] || [ -d "$(dirname "$a")" ]; then
+      d=$a
+      [ -d "$d" ] || d=$(dirname "$d")
+      d=$(cd "$d" && pwd -P)
+      add_dir_mount "$d"
+    fi
+  done
+fi
+
+# Persistent editor state and caches (undo history, shada, LSP caches).
+state_dir=${XDG_STATE_HOME:-$HOME/.local/state}/nvim-clj-container
+cache_dir=${XDG_CACHE_HOME:-$HOME/.cache}/nvim-clj-container
+mkdir -p "$state_dir" "$cache_dir"
+RUN+=(-v "$state_dir:$CONTAINER_HOME/.local/state" -v "$cache_dir:$CONTAINER_HOME/.cache")
+
+# Clojure dependency caches. Pre-create them so they are owned by you, not root.
+if [ "${NVIM_CLJ_SHARE_CACHES:-1}" = 1 ]; then
+  mkdir -p "$HOME/.m2" "$HOME/.gitlibs"
+  RUN+=(-v "$HOME/.m2:$CONTAINER_HOME/.m2" -v "$HOME/.gitlibs:$CONTAINER_HOME/.gitlibs")
+  for d in .lein .deps.clj .clojure; do
+    if [ -d "$HOME/$d" ]; then RUN+=(-v "$HOME/$d:$CONTAINER_HOME/$d"); fi
+  done
+  if [ -d "${XDG_CONFIG_HOME:-$HOME/.config}/clojure" ]; then
+    RUN+=(-v "${XDG_CONFIG_HOME:-$HOME/.config}/clojure:$CONTAINER_HOME/.config/clojure")
+  fi
+else
+  for d in m2 gitlibs lein deps.clj; do
+    mkdir -p "$cache_dir/$d"
+    RUN+=(-v "$cache_dir/$d:$CONTAINER_HOME/.$d")
+  done
+fi
+
+# Read-only configuration from the host.
+ro_mount() { # host-path container-path
+  if [ -e "$1" ]; then RUN+=(-v "$1:$2:ro"); fi
+}
+cfg=${XDG_CONFIG_HOME:-$HOME/.config}
+ro_mount "$HOME/.gitconfig" "$CONTAINER_HOME/.gitconfig"
+ro_mount "$cfg/git" "$CONTAINER_HOME/.config/git"
+ro_mount "$cfg/clojure-lsp" "$CONTAINER_HOME/.config/clojure-lsp"
+ro_mount "$cfg/clj-kondo" "$CONTAINER_HOME/.config/clj-kondo"
+ro_mount "$HOME/.lsp" "$CONTAINER_HOME/.lsp"
+ro_mount "$HOME/.ssh/known_hosts" "$CONTAINER_HOME/.ssh/known_hosts"
+user_dir=${NVIM_CLJ_USER_DIR:-$cfg/nvim-clj-user}
+if [ -d "$user_dir" ]; then
+  RUN+=(-v "$user_dir:$CONTAINER_HOME/.config/nvim-clj-user:ro" -e "NVIM_CLJ_USER_DIR=$CONTAINER_HOME/.config/nvim-clj-user")
+fi
+
+# SSH agent (private git deps). Docker Desktop on macOS exposes a fixed socket.
+if [ "$os" = Darwin ] && [ "${ENGINE##*/}" = docker ]; then
+  RUN+=(-v /run/host-services/ssh-auth.sock:/run/ssh-agent.sock -e SSH_AUTH_SOCK=/run/ssh-agent.sock)
+elif [ -n "${SSH_AUTH_SOCK:-}" ] && [ -S "${SSH_AUTH_SOCK}" ]; then
+  RUN+=(-v "$SSH_AUTH_SOCK:/run/ssh-agent.sock" -e SSH_AUTH_SOCK=/run/ssh-agent.sock)
+fi
+
+# Environment passed by name (values never appear on the command line).
+for v in TERM COLORTERM TZ \
+         HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy \
+         CLJ_JVM_OPTS JAVA_OPTS LEIN_JVM_OPTS \
+         NVIM_CLJ_NERD_FONT NVIM_CLJ_COLORSCHEME NVIM_CLJ_NREPL_VERSION NVIM_CLJ_CIDER_NREPL_VERSION \
+         ${NVIM_CLJ_ENV:-}; do
+  if [ -n "${!v:-}" ]; then RUN+=(-e "$v"); fi
+done
+
+# shellcheck disable=SC2206
+if [ -n "${NVIM_CLJ_DOCKER_ARGS:-}" ]; then RUN+=(${NVIM_CLJ_DOCKER_ARGS}); fi
+
+RUN+=("$NVIM_CLJ_IMAGE")
+case "$MODE" in
+  shell) RUN+=(--shell) ;;
+  exec) RUN+=(--exec) ;;
+  doctor) RUN+=(--doctor) ;;
+  version) RUN+=(--version) ;;
+esac
+RUN+=(${CMD_ARGS[@]+"${CMD_ARGS[@]}"})
+
+if [ "$PRINT" = 1 ]; then
+  printf '%q' "$ENGINE"
+  for a in "${RUN[@]}"; do printf ' %q' "$a"; done
+  printf '\n'
+  exit 0
+fi
+
+########################################################################
+# Make sure the image is there
+########################################################################
+if [ "$PULL" = 1 ] || ! "$ENGINE" image inspect "$NVIM_CLJ_IMAGE" >/dev/null 2>&1; then
+  info "pulling $NVIM_CLJ_IMAGE"
+  if ! "$ENGINE" pull "$NVIM_CLJ_IMAGE" >&2; then
+    if [ -n "$REPO_DIR" ] && [ "${NVIM_CLJ_AUTO_BUILD:-1}" = 1 ]; then
+      info "pull failed; building $NVIM_CLJ_IMAGE from $REPO_DIR (one-time, a few minutes)"
+      # shellcheck disable=SC2086
+      "$ENGINE" build -t "$NVIM_CLJ_IMAGE" ${NVIM_CLJ_BUILD_ARGS:-} "$REPO_DIR" >&2
+    else
+      die "could not pull $NVIM_CLJ_IMAGE"
+    fi
+  fi
+fi
+
+exec "$ENGINE" "${RUN[@]}"

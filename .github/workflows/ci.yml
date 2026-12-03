@@ -1,0 +1,69 @@
+# Test, then publish ghcr.io/<owner>/nvim-clj for linux/amd64 and linux/arm64.
+# The launcher's default image is ghcr.io/nvim-clj/nvim-clj; if you publish
+# under another owner, change NVIM_CLJ_IMAGE in ./nvim-clj to match.
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  schedule:
+    - cron: '17 4 * * 1' # weekly rebuild picks up Ubuntu security updates
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/nvim-clj
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y shellcheck tmux
+      - run: make lint test-launcher test-install
+      - name: Build image (amd64) for testing
+        run: docker build -t nvim-clj:ci .
+      - name: Integration suite inside the image (incl. JVM jack-in)
+        run: |
+          NVIM_CLJ_IMAGE=nvim-clj:ci ./nvim-clj --exec env NVIM_CLJ_TEST_JVM=1 \
+            NVIM_CLJ_USER_DIR=$PWD/test/fixtures/user nvim --headless -c 'luafile test/nvim/run.lua'
+      - name: End-to-end (launcher, uid mapping, offline start, TUI)
+        run: NVIM_CLJ_IMAGE=nvim-clj:ci test/e2e_container.sh
+      - name: Local mode from an empty HOME
+        run: make test-local
+
+  publish:
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=sha,prefix=sha-
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: NVIM_CLJ_VERSION=${{ github.ref_name }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

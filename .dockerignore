@@ -1,0 +1,7 @@
+.git
+test
+**/.nrepl-port
+**/.lsp/.cache
+**/.clj-kondo/.cache
+**/.cpcache
+README.md

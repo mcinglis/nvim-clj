@@ -16,8 +16,10 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/nvim-clj-e2e.XXXXXX")
 T=$(cd "$T" && pwd -P)
 export XDG_STATE_HOME="$T/state" XDG_CACHE_HOME="$T/cache"
 HOST_REPL=""
+CHECKOUT_IMAGE=nvim-clj:e2e-checkout
 cleanup() {
   [ -n "$HOST_REPL" ] && "$ENGINE" rm -f "$HOST_REPL" >/dev/null 2>&1
+  "$ENGINE" rmi -f "$CHECKOUT_IMAGE" >/dev/null 2>&1
   command -v tmux >/dev/null 2>&1 && tmux kill-session -t nvim-clj-e2e 2>/dev/null
   rm -rf "$T"
 }
@@ -94,6 +96,52 @@ EOF
   rm -f "$P/.nrepl-port" "$P/.eval.lua"
 else
   skip "Conjure reaches an external nREPL" "host networking is Linux-only"
+fi
+
+# --- working from a checkout ---------------------------------------------------
+# A copy of this checkout (so edits stay out of the real one) with its own
+# image tag. Pass sandbox-specific build flags with NVIM_CLJ_BUILD_ARGS.
+C="$T/checkout"
+mkdir -p "$C"
+(cd "$REPO" && tar cf - --exclude=.git .) | (cd "$C" && tar xf -)
+dev() { (cd "$P" && env -u NVIM_CLJ_IMAGE NVIM_CLJ_LOCAL_IMAGE="$CHECKOUT_IMAGE" "$C/nvim-clj" "$@" 2>&1); }
+
+out=$(dev --exec true); st=$?
+if [ $st -eq 0 ] && grep -q "building $CHECKOUT_IMAGE" <<<"$out"; then
+  ok "checkout: the first run builds the local image"
+else
+  not_ok "checkout: the first run builds the local image" "$out"
+fi
+out=$(dev --exec true); st=$?
+if [ $st -eq 0 ] && ! grep -q building <<<"$out"; then ok "checkout: later runs reuse it"; else not_ok "checkout: later runs reuse it" "$out"; fi
+
+printf "\nvim.g.nvim_clj_live_edit = 'yes'\n" >> "$C/config/lua/nvim_clj/keymaps.lua"
+out=$(dev --headless "+lua io.stdout:write('LIVE=' .. tostring(vim.g.nvim_clj_live_edit))" +qall); st=$?
+if [ $st -eq 0 ] && grep -q 'LIVE=yes' <<<"$out" && ! grep -q building <<<"$out"; then
+  ok "checkout: config edits apply on the next start, without a rebuild"
+else
+  not_ok "checkout: config edits apply on the next start, without a rebuild" "$out"
+fi
+
+printf '\n# e2e: change a build input\n' >> "$C/docker/entrypoint.sh"
+out=$(dev --exec true); st=$?
+if [ $st -eq 0 ] && grep -q 'build inputs changed' <<<"$out" && grep -q "building $CHECKOUT_IMAGE" <<<"$out"; then
+  ok "checkout: changing a build input rebuilds the image"
+else
+  not_ok "checkout: changing a build input rebuilds the image" "$out"
+fi
+
+# Adding a plugin: the image is rebuilt with it, and the editor (running as
+# you, with the checkout's config mounted) records it in the checkout's lockfile.
+awk -v add="  { src = 'https://github.com/tpope/vim-surround', version = 'v2.2' }," \
+  '{ print } /nvim-mini\/mini\.nvim/ { print add }' "$C/config/lua/nvim_clj/plugins.lua" > "$T/plugins.lua" \
+  && mv "$T/plugins.lua" "$C/config/lua/nvim_clj/plugins.lua"
+out=$(dev --headless "+lua io.stdout:write('ERRORS=' .. #require('nvim_clj.util').errors .. ' CS=' .. vim.fn.maparg('cs', 'n'))" +qall); st=$?
+if [ $st -eq 0 ] && grep -q "building $CHECKOUT_IMAGE" <<<"$out" && grep -q 'ERRORS=0 CS=<Plug>Csurround' <<<"$out" \
+  && grep -q '"vim-surround"' "$C/config/nvim-pack-lock.json"; then
+  ok "checkout: adding a plugin rebuilds, loads it, and records it in the checkout's lockfile"
+else
+  not_ok "checkout: adding a plugin rebuilds, loads it, and records it in the checkout's lockfile" "$out" "$(cat "$C/config/nvim-pack-lock.json")"
 fi
 
 # --- interactive TUI ----------------------------------------------------------

@@ -1,12 +1,10 @@
-# Test, then publish ghcr.io/<owner>/nvim-clj for linux/amd64 and linux/arm64.
-# The launcher's default image is ghcr.io/nvim-clj/nvim-clj; if you publish
-# under another owner, change NVIM_CLJ_IMAGE in ./nvim-clj to match.
+# Test, then publish ghcr.io/mcinglis/nvim-clj for linux/amd64 and linux/arm64
+# (the image a launcher outside a checkout pulls).
 name: ci
 
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
   schedule:
     - cron: '17 4 * * 1' # weekly rebuild picks up Ubuntu security updates
@@ -16,7 +14,7 @@ permissions:
   packages: write
 
 env:
-  IMAGE: ghcr.io/${{ github.repository_owner }}/nvim-clj
+  IMAGE: ghcr.io/mcinglis/nvim-clj
 
 jobs:
   test:
@@ -31,7 +29,7 @@ jobs:
         run: |
           NVIM_CLJ_IMAGE=nvim-clj:ci ./nvim-clj --exec env NVIM_CLJ_TEST_JVM=1 \
             NVIM_CLJ_USER_DIR=$PWD/test/fixtures/user nvim --headless -c 'luafile test/nvim/run.lua'
-      - name: End-to-end (launcher, uid mapping, offline start, TUI)
+      - name: End-to-end (launcher, uid mapping, offline start, checkout workflow, TUI)
         run: NVIM_CLJ_IMAGE=nvim-clj:ci test/e2e_container.sh
       - name: Local mode from an empty HOME
         run: make test-local
@@ -55,7 +53,6 @@ jobs:
           images: ${{ env.IMAGE }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
-            type=semver,pattern={{version}}
             type=sha,prefix=sha-
       - uses: docker/build-push-action@v6
         with:
@@ -64,6 +61,6 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          build-args: NVIM_CLJ_VERSION=${{ github.ref_name }}
+          build-args: NVIM_CLJ_REVISION=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

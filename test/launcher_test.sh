@@ -34,7 +34,10 @@ for engine in docker podman; do
 log="\${FAKE_ENGINE_LOG:-$T/engine.log}"
 { echo "== $engine"; printf '%s\n' "\$@"; } >> "\$log"
 case "\$1 \${2:-}" in
-  "image inspect") exit \${FAKE_IMAGE_PRESENT:-0} ;;
+  "image inspect")
+    # present (0) or missing (1); with --format, print the inputs label
+    if [ "\${FAKE_IMAGE_PRESENT:-0}" = 0 ] && [ "\${3:-}" = --format ]; then echo "\${FAKE_LABEL:-}"; fi
+    exit \${FAKE_IMAGE_PRESENT:-0} ;;
   "pull "*) exit \${FAKE_PULL_STATUS:-0} ;;
   "build "*) exit 0 ;;
   "info "*) echo "\${FAKE_INFO:-[\"name=seccomp,profile=builtin\"]}"; exit 0 ;;
@@ -71,8 +74,9 @@ gid=$(id -g)
 # --- tests --------------------------------------------------------------------
 run "$PROJECT/src" --print
 expect_has "--print shows a docker run with uid mapping, same-path mount and workdir" \
-  "docker run --rm -i" "--user $uid:$gid" "-v $PROJECT:$PROJECT" "-w $PROJECT/src" \
-  "ghcr.io/nvim-clj/nvim-clj:latest"
+  "docker run --rm -i" "--user $uid:$gid" "-v $PROJECT:$PROJECT" "-w $PROJECT/src"
+expect_has "from a checkout: local image, checkout config mounted live (read-write)" \
+  "nvim-clj:local" "-v $REPO/config:/opt/nvim-clj/config "
 
 if [ "$(uname -s)" = Linux ]; then
   run "$PROJECT" --print
@@ -124,13 +128,13 @@ expect_has "mounts user overrides and host config read-only" \
   "-v $HOME/.config/clojure-lsp:/home/nvim-clj/.config/clojure-lsp:ro"
 
 run "$PROJECT" --print --shell -lc 'echo hi'
-expect_has "--shell passes through to the entrypoint" "nvim-clj:latest --shell -lc"
+expect_has "--shell passes through to the entrypoint" "nvim-clj:local --shell -lc"
 run "$PROJECT" --print --exec clojure -M:test
-expect_has "--exec passes the command" "nvim-clj:latest --exec clojure -M:test"
+expect_has "--exec passes the command" "nvim-clj:local --exec clojure -M:test"
 run "$PROJECT" --print --doctor
-expect_has "--doctor" "nvim-clj:latest --doctor"
+expect_has "--doctor" "nvim-clj:local --doctor"
 run "$PROJECT" --print -- --headless +qa
-expect_has "-- passes nvim flags" "nvim-clj:latest --headless +qa"
+expect_has "-- passes nvim flags" "nvim-clj:local --headless +qa"
 
 run "$PROJECT" --exec
 if [ "$STATUS" -ne 0 ] && has "--exec needs a command"; then ok "--exec without a command fails"; else not_ok "--exec without a command fails" "$OUT"; fi
@@ -143,7 +147,11 @@ else
 fi
 
 NVIM_CLJ_IMAGE=example/nvim-clj:dev run "$PROJECT" --print
-expect_has "NVIM_CLJ_IMAGE selects the image" "example/nvim-clj:dev"
+if [ "$STATUS" -eq 0 ] && has "example/nvim-clj:dev" && ! has "/opt/nvim-clj/config"; then
+  ok "NVIM_CLJ_IMAGE selects the image, without the checkout config mount"
+else
+  not_ok "NVIM_CLJ_IMAGE selects the image, without the checkout config mount" "$OUT"
+fi
 
 NVIM_CLJ_DOCKER_ARGS="--memory 4g --cpus 2" run "$PROJECT" --print
 expect_has "NVIM_CLJ_DOCKER_ARGS are appended" "--memory 4g --cpus 2"
@@ -163,26 +171,53 @@ fi
 NVIM_CLJ_MOUNT="$PROJECT/src" run "$PROJECT" --print
 if [ "$STATUS" -ne 0 ] && has "outside the mount root"; then ok "cwd outside NVIM_CLJ_MOUNT is an error"; else not_ok "cwd outside NVIM_CLJ_MOUNT is an error" "$OUT"; fi
 
-# Real (non --print) invocation against the fake engine.
+# Real (non --print) invocations against the fake engine.
+log_has() { grep -qx -- "$1" "$T/engine.log" 2>/dev/null; }
+
+# Checkout, no image yet: build it (labelled with the inputs hash), never pull.
 rm -f "$T/engine.log"
-run "$PROJECT" src/app/core.clj
-if [ "$STATUS" -eq 0 ] && grep -q '^image$' "$T/engine.log" && grep -q '^src/app/core.clj$' "$T/engine.log" && ! grep -q '^pull$' "$T/engine.log"; then
-  ok "runs the engine directly when the image is present"
+FAKE_IMAGE_PRESENT=1 run "$PROJECT" src/app/core.clj
+HASH=$(sed -n 's/^nvim-clj\.inputs=//p' "$T/engine.log" | head -1)
+if [ "$STATUS" -eq 0 ] && log_has build && log_has "$REPO" && log_has "nvim-clj:local" \
+  && [ ${#HASH} -eq 64 ] && ! log_has pull && log_has src/app/core.clj; then
+  ok "checkout: builds nvim-clj:local when missing, then runs it"
 else
-  not_ok "runs the engine directly when the image is present" "$(cat "$T/engine.log")"
+  not_ok "checkout: builds nvim-clj:local when missing, then runs it" "$(cat "$T/engine.log" 2>/dev/null)" "$OUT"
 fi
 
 rm -f "$T/engine.log"
-FAKE_IMAGE_PRESENT=1 run "$PROJECT"
-if [ "$STATUS" -eq 0 ] && grep -q '^pull$' "$T/engine.log"; then ok "pulls a missing image"; else not_ok "pulls a missing image" "$(cat "$T/engine.log" 2>/dev/null)" "$OUT"; fi
+FAKE_LABEL=$HASH run "$PROJECT"
+if [ "$STATUS" -eq 0 ] && ! log_has build && log_has run; then
+  ok "checkout: no rebuild when the build inputs are unchanged"
+else
+  not_ok "checkout: no rebuild when the build inputs are unchanged" "$(cat "$T/engine.log")" "$OUT"
+fi
 
 rm -f "$T/engine.log"
-FAKE_IMAGE_PRESENT=1 FAKE_PULL_STATUS=1 run "$PROJECT"
-if [ "$STATUS" -eq 0 ] && grep -q '^build$' "$T/engine.log" && grep -qx "$REPO" "$T/engine.log"; then
-  ok "builds from the checkout when the pull fails"
+FAKE_LABEL=0000stale run "$PROJECT"
+if [ "$STATUS" -eq 0 ] && log_has build && has "build inputs changed"; then
+  ok "checkout: rebuilds when the build inputs changed"
 else
-  not_ok "builds from the checkout when the pull fails" "$(cat "$T/engine.log" 2>/dev/null)" "$OUT"
+  not_ok "checkout: rebuilds when the build inputs changed" "$(cat "$T/engine.log")" "$OUT"
 fi
+
+rm -f "$T/engine.log"
+NVIM_CLJ_BUILD_ARGS="--build-arg PARSER_SOURCE=git" run "$PROJECT" --build
+if [ "$STATUS" -eq 0 ] && log_has build && log_has "PARSER_SOURCE=git" && ! log_has run; then
+  ok "--build rebuilds (with NVIM_CLJ_BUILD_ARGS) and exits"
+else
+  not_ok "--build rebuilds (with NVIM_CLJ_BUILD_ARGS) and exits" "$(cat "$T/engine.log")" "$OUT"
+fi
+
+run "$PROJECT" --pull
+if [ "$STATUS" -ne 0 ] && has "builds its own image"; then ok "--pull from a checkout explains the local image"; else not_ok "--pull from a checkout explains the local image" "$OUT"; fi
+
+# An explicit image is pulled when missing, and a failed pull is an error.
+rm -f "$T/engine.log"
+NVIM_CLJ_IMAGE=example/x:1 FAKE_IMAGE_PRESENT=1 run "$PROJECT"
+if [ "$STATUS" -eq 0 ] && log_has pull && log_has example/x:1 && ! log_has build; then ok "pulls a missing NVIM_CLJ_IMAGE"; else not_ok "pulls a missing NVIM_CLJ_IMAGE" "$(cat "$T/engine.log" 2>/dev/null)" "$OUT"; fi
+NVIM_CLJ_IMAGE=example/x:1 FAKE_IMAGE_PRESENT=1 FAKE_PULL_STATUS=1 run "$PROJECT"
+if [ "$STATUS" -ne 0 ] && has "could not pull example/x:1"; then ok "a failed pull is an error"; else not_ok "a failed pull is an error" "$OUT"; fi
 
 rm -f "$T/engine.log"
 FAKE_INFO='["name=rootless"]' run "$PROJECT"
@@ -203,20 +238,35 @@ STATUS=$?
 if [ "$STATUS" -ne 0 ] && has "nvim-clj --local"; then ok "without docker/podman suggests --local"; else not_ok "without docker/podman suggests --local" "$OUT"; fi
 
 run "$PROJECT" --install "$T/bin"
-if [ "$STATUS" -eq 0 ] && [ -x "$T/bin/nvim-clj" ] && cmp -s "$LAUNCHER" "$T/bin/nvim-clj"; then
-  ok "--install copies the launcher"
+if [ "$STATUS" -eq 0 ] && [ -L "$T/bin/nvim-clj" ] && [ "$(readlink "$T/bin/nvim-clj")" = "$LAUNCHER" ]; then
+  ok "--install from a checkout symlinks the checkout's launcher"
 else
-  not_ok "--install copies the launcher" "$OUT"
+  not_ok "--install from a checkout symlinks the checkout's launcher" "$OUT" "$(ls -l "$T/bin" 2>&1)"
 fi
-# An installed copy (not in a checkout) must still work, without --build.
 OUT=$(cd "$PROJECT" && PATH="$FAKEBIN:$PATH" "$T/bin/nvim-clj" --print 2>&1); STATUS=$?
-expect_has "installed copy works outside the checkout" "docker run --rm -i"
-OUT=$(cd "$PROJECT" && PATH="$FAKEBIN:$PATH" "$T/bin/nvim-clj" --build 2>&1); STATUS=$?
+expect_has "the symlinked command runs the checkout (local image, live config)" "nvim-clj:local" "-v $REPO/config:/opt/nvim-clj/config"
+
+# A plain copy (not in a checkout) uses the published image.
+mkdir -p "$T/copy"
+cp "$LAUNCHER" "$T/copy/nvim-clj"
+OUT=$(cd "$PROJECT" && PATH="$FAKEBIN:$PATH" "$T/copy/nvim-clj" --print 2>&1); STATUS=$?
+if [ "$STATUS" -eq 0 ] && has "ghcr.io/mcinglis/nvim-clj:latest" && ! has "/opt/nvim-clj/config"; then
+  ok "a copy outside a checkout uses ghcr.io/mcinglis/nvim-clj:latest"
+else
+  not_ok "a copy outside a checkout uses ghcr.io/mcinglis/nvim-clj:latest" "$OUT"
+fi
+OUT=$(cd "$PROJECT" && PATH="$FAKEBIN:$PATH" "$T/copy/nvim-clj" --build 2>&1); STATUS=$?
 if [ "$STATUS" -ne 0 ] && has "must be run from a checkout"; then ok "--build outside a checkout explains why it cannot"; else not_ok "--build outside a checkout explains why it cannot" "$OUT"; fi
+OUT=$(cd "$PROJECT" && PATH="$FAKEBIN:$PATH" "$T/copy/nvim-clj" --install "$T/bin2" 2>&1); STATUS=$?
+if [ "$STATUS" -eq 0 ] && [ ! -L "$T/bin2/nvim-clj" ] && cmp -s "$LAUNCHER" "$T/bin2/nvim-clj"; then
+  ok "--install from a copy copies it"
+else
+  not_ok "--install from a copy copies it" "$OUT"
+fi
 
 # Piped execution (bash -c "$(curl ...)"): no script file on disk.
 OUT=$(cd "$PROJECT" && PATH="$FAKEBIN:$PATH" bash -c "$(cat "$LAUNCHER")" nvim-clj --print 2>&1); STATUS=$?
-expect_has "works when run as bash -c \"\$(curl ...)\"" "docker run --rm -i" "-v $PROJECT:$PROJECT"
+expect_has "works when run as bash -c \"\$(curl ...)\"" "docker run --rm -i" "-v $PROJECT:$PROJECT" "ghcr.io/mcinglis/nvim-clj:latest"
 
 run "$PROJECT" --local --print
 if [ "$STATUS" -ne 0 ] && has "--print does not apply to --local"; then ok "--local is a modifier, not a mode (--local --print)"; else not_ok "--local is a modifier, not a mode (--local --print)" "$OUT"; fi

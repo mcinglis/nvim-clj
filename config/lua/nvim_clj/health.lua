@@ -33,7 +33,7 @@ function M.check()
   local util = require('nvim_clj.util')
 
   h.start('nvim-clj')
-  h.info('version: ' .. (vim.env.NVIM_CLJ_VERSION or 'dev'))
+  h.info('image revision: ' .. (vim.env.NVIM_CLJ_REVISION or 'none (not in the container)'))
   h.info('mode: ' .. (util.in_container() and 'container' or 'local'))
   h.info('config: ' .. vim.fn.stdpath('config'))
   h.info('user overrides: ' .. require('nvim_clj.user').dir())

@@ -41,7 +41,7 @@ case "${1:-}" in
     exit 0
     ;;
   --version)
-    echo "nvim-clj ${NVIM_CLJ_VERSION:-dev}"
+    echo "nvim-clj (image revision: ${NVIM_CLJ_REVISION:-local})"
     nvim --version | head -1
     clojure --version 2>/dev/null | tail -1
     clojure-lsp --version 2>/dev/null | head -1

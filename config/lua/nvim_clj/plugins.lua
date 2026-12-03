@@ -45,10 +45,18 @@ function M.setup()
   end
   local ok, err = pcall(vim.pack.add, M.specs, { confirm = false })
   if not ok then
-    -- vim.pack loads whatever did install; keep going with the rest.
+    -- An error aborts vim.pack.add() before it loads anything, so load every
+    -- plugin that is on disk ourselves (`packadd!` during startup, like
+    -- vim.pack does) and keep the rest of the distribution working.
+    local bang = vim.v.vim_did_enter == 0 and '! ' or ' '
+    for _, name in ipairs(M.names()) do
+      if not vim.list_contains(M.missing(), name) then
+        pcall(vim.cmd, 'packadd' .. bang .. name)
+      end
+    end
     table.insert(require('nvim_clj.util').errors, 'vim.pack: ' .. tostring(err))
     vim.schedule(function()
-      vim.notify('nvim-clj: some plugins failed to install:\n' .. tostring(err), vim.log.levels.ERROR)
+      vim.notify('nvim-clj: vim.pack failed; loaded the plugins that are installed:\n' .. tostring(err), vim.log.levels.ERROR)
     end)
   end
 end

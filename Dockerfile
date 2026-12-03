@@ -69,10 +69,10 @@ RUN NVIM_CLJ_PARSER_SOURCE=${PARSER_SOURCE} \
 
 ############################################################################
 FROM base AS final
-ARG NVIM_CLJ_VERSION=dev
+ARG NVIM_CLJ_REVISION=local
 LABEL org.opencontainers.image.title="nvim-clj" \
       org.opencontainers.image.description="Neovim distribution for Clojure: Conjure, clojure-lsp, paredit, babashka, Clojure CLI, Leiningen" \
-      org.opencontainers.image.version="${NVIM_CLJ_VERSION}"
+      org.opencontainers.image.revision="${NVIM_CLJ_REVISION}"
 
 COPY --from=tools /opt/nvim-clj/tools /opt/nvim-clj/tools
 COPY --from=bake /opt/nvim-clj/share /opt/nvim-clj/share
@@ -80,9 +80,17 @@ COPY config/ /opt/nvim-clj/config/
 COPY versions.env /opt/nvim-clj/versions.env
 COPY --chmod=0755 docker/entrypoint.sh /opt/nvim-clj/bin/entrypoint
 
-ENV NVIM_CLJ_VERSION=${NVIM_CLJ_VERSION} \
+ENV NVIM_CLJ_REVISION=${NVIM_CLJ_REVISION} \
     NVIM_CLJ_NREPL_VERSION=1.8.0 \
     NVIM_CLJ_CIDER_NREPL_VERSION=0.64.1
+
+# The editor runs as the host user's uid, but the baked plugin repositories
+# are owned by root; vim.pack runs git in them (e.g. to record a newly added
+# plugin in the lockfile), which git refuses for repositories owned by
+# someone else unless they are marked safe.
+RUN for d in /opt/nvim-clj/share/site/pack/core/opt/*/; do \
+      git config --system --add safe.directory "${d%/}"; \
+    done
 
 # Fail the build if the baked editor does not start cleanly.
 RUN nvim --headless "+lua if #require('nvim_clj.util').errors > 0 then io.stderr:write(table.concat(require('nvim_clj.util').errors, '\n')) vim.cmd('cquit 1') end" +qall \

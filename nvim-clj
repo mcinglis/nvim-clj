@@ -7,21 +7,32 @@
 # Leiningen from a container image, mounting the current project at the same
 # path it has on the host. Nothing to install except Docker or Podman.
 #
+# Where the image comes from:
+#   From a checkout (this file in the repository, or a symlink to it, which is
+#   what --install makes): the image is built locally as nvim-clj:local and
+#   rebuilt automatically when its build inputs change, and the checkout's
+#   config/ is mounted into the container, so config edits apply on restart.
+#   Anywhere else (a copy, or bash -c "$(curl ...)"): ghcr.io/mcinglis/nvim-clj:latest
+#   is pulled.
+#
 # Launcher options:
 #   --shell             open a bash shell in the container
 #   --exec CMD [ARGS]   run a command in the container (e.g. --exec clojure -M:test)
 #   --doctor            print the health report (:checkhealth nvim_clj)
 #   --version           print versions of the bundled tools
-#   --pull              pull the latest image before running
-#   --build             build the image from this checkout
+#   --pull              pull the published image again before running
+#   --build             rebuild the local image now (checkout only)
 #   --print             print the container command instead of running it
 #   --local             run without a container (needs Neovim >= 0.12, or
 #                       installs it); first run bootstraps plugins and tools
-#   --install [DIR]     install this launcher into DIR (default ~/.local/bin)
+#   --install [DIR]     put nvim-clj on your PATH in DIR (default ~/.local/bin):
+#                       a symlink to this checkout, or a copy
 #   -h, --help          show this help
 #
 # Environment:
-#   NVIM_CLJ_IMAGE         image (default ghcr.io/nvim-clj/nvim-clj:latest)
+#   NVIM_CLJ_IMAGE         run this image instead (no local build, no config mount)
+#   NVIM_CLJ_BUILD_ARGS    extra arguments for the local `docker build` (word-split)
+#   NVIM_CLJ_LOCAL_IMAGE   tag for the image built from a checkout (default nvim-clj:local)
 #   NVIM_CLJ_ENGINE        docker | podman (default: first one found)
 #   NVIM_CLJ_MOUNT         project directory to mount (default: git root, else $PWD)
 #   NVIM_CLJ_NETWORK       container network (default: host on Linux, bridge elsewhere)
@@ -32,12 +43,12 @@
 #   NVIM_CLJ_DOCKER_ARGS   extra arguments for `docker run` (word-split)
 #   NVIM_CLJ_USER_DIR      your overrides (default ~/.config/nvim-clj-user)
 #
-# Zero-install:  bash -c "$(curl -fsSL https://raw.githubusercontent.com/nvim-clj/nvim-clj/main/nvim-clj)" nvim-clj
+# Zero-install:  bash -c "$(curl -fsSL https://raw.githubusercontent.com/mcinglis/nvim-clj/main/nvim-clj)" nvim-clj
 set -euo pipefail
 
-NVIM_CLJ_IMAGE=${NVIM_CLJ_IMAGE:-ghcr.io/nvim-clj/nvim-clj:latest}
-NVIM_CLJ_REPO=${NVIM_CLJ_REPO:-https://github.com/nvim-clj/nvim-clj}
-NVIM_CLJ_SCRIPT_URL=${NVIM_CLJ_SCRIPT_URL:-https://raw.githubusercontent.com/nvim-clj/nvim-clj/main/nvim-clj}
+PUBLISHED_IMAGE=ghcr.io/mcinglis/nvim-clj:latest
+NVIM_CLJ_REPO=${NVIM_CLJ_REPO:-https://github.com/mcinglis/nvim-clj}
+NVIM_CLJ_SCRIPT_URL=${NVIM_CLJ_SCRIPT_URL:-https://raw.githubusercontent.com/mcinglis/nvim-clj/main/nvim-clj}
 CONTAINER_HOME=/home/nvim-clj
 
 die() { printf 'nvim-clj: %s\n' "$*" >&2; exit 1; }
@@ -67,6 +78,17 @@ if [ -f "${BASH_SOURCE[0]:-}" ]; then
 fi
 
 os=$(uname -s)
+
+# Which image: an explicit NVIM_CLJ_IMAGE wins; a checkout builds its own.
+DEV=0
+if [ -n "${NVIM_CLJ_IMAGE:-}" ]; then
+  IMAGE=$NVIM_CLJ_IMAGE
+elif [ -n "$REPO_DIR" ]; then
+  IMAGE=${NVIM_CLJ_LOCAL_IMAGE:-nvim-clj:local}
+  DEV=1
+else
+  IMAGE=$PUBLISHED_IMAGE
+fi
 
 ########################################################################
 # Argument parsing
@@ -106,13 +128,19 @@ fi
 if [ "$MODE" = install ]; then
   dir=${INSTALL_DIR:-$HOME/.local/bin}
   mkdir -p "$dir"
-  if [ -n "$SELF" ]; then
-    cp "$SELF" "$dir/nvim-clj.tmp"
+  if [ -n "$REPO_DIR" ]; then
+    # A symlink: the command on your PATH always runs this checkout.
+    ln -sfn "$SELF" "$dir/nvim-clj"
+    info "linked $dir/nvim-clj -> $SELF"
   else
-    curl -fsSL "$NVIM_CLJ_SCRIPT_URL" -o "$dir/nvim-clj.tmp" || die "download failed: $NVIM_CLJ_SCRIPT_URL"
+    if [ -n "$SELF" ]; then
+      cp "$SELF" "$dir/nvim-clj.tmp"
+    else
+      curl -fsSL "$NVIM_CLJ_SCRIPT_URL" -o "$dir/nvim-clj.tmp" || die "download failed: $NVIM_CLJ_SCRIPT_URL"
+    fi
+    chmod 0755 "$dir/nvim-clj.tmp" && mv "$dir/nvim-clj.tmp" "$dir/nvim-clj"
+    info "installed $dir/nvim-clj"
   fi
-  chmod 0755 "$dir/nvim-clj.tmp" && mv "$dir/nvim-clj.tmp" "$dir/nvim-clj"
-  info "installed $dir/nvim-clj"
   case ":$PATH:" in *":$dir:"*) ;; *) info "note: $dir is not on your PATH" ;; esac
   exit 0
 fi
@@ -210,10 +238,44 @@ if [ -z "$ENGINE" ]; then
 fi
 command -v "$ENGINE" >/dev/null 2>&1 || die "$ENGINE not found"
 
+########################################################################
+# Local image (checkout): rebuilt when the files that go into it change
+########################################################################
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -c1-64
+  else shasum -a 256 | cut -c1-64
+  fi
+}
+
+# Hash of what the image bakes in. The rest of config/ is mounted live, so
+# editing it does not need a rebuild.
+build_inputs_hash() {
+  (
+    cd "$REPO_DIR" || exit 1
+    for f in Dockerfile .dockerignore versions.env scripts/install-tools.sh docker/entrypoint.sh \
+             config/nvim-pack-lock.json config/lua/nvim_clj/plugins.lua \
+             config/lua/nvim_clj/treesitter.lua config/lua/nvim_clj/bake.lua docker/certs/*.crt; do
+      if [ -f "$f" ]; then printf '== %s\n' "$f"; cat "$f"; fi
+    done
+  ) | sha256_stdin
+}
+
+build_local_image() {
+  local hash
+  hash=$(build_inputs_hash)
+  info "building $IMAGE from $REPO_DIR"
+  # shellcheck disable=SC2086
+  "$ENGINE" build --label "nvim-clj.inputs=$hash" -t "$IMAGE" ${NVIM_CLJ_BUILD_ARGS:-} "$REPO_DIR" >&2 \
+    || die "image build failed"
+}
+
 if [ "$MODE" = build ]; then
   [ -n "$REPO_DIR" ] || die "--build must be run from a checkout of $NVIM_CLJ_REPO"
-  # shellcheck disable=SC2086
-  exec "$ENGINE" build -t "$NVIM_CLJ_IMAGE" ${NVIM_CLJ_BUILD_ARGS:-} "$REPO_DIR"
+  build_local_image
+  exit 0
+fi
+if [ "$PULL" = 1 ] && [ "$DEV" = 1 ]; then
+  die "--pull: this checkout builds its own image ($IMAGE); to use the published one, set NVIM_CLJ_IMAGE=$PUBLISHED_IMAGE"
 fi
 
 ########################################################################
@@ -278,6 +340,12 @@ case "$physical_pwd/" in
   *) die "current directory $physical_pwd is outside the mount root $root" ;;
 esac
 RUN+=(-v "$root:$root" -w "$physical_pwd")
+
+# Checkout: use its config/ live (read-write, so vim.pack can update the
+# lockfile you commit).
+if [ "$DEV" = 1 ]; then
+  RUN+=(-v "$REPO_DIR/config:/opt/nvim-clj/config")
+fi
 
 # Files given on the command line that live outside the project.
 mounted=" $root "
@@ -362,7 +430,7 @@ done
 # shellcheck disable=SC2206
 if [ -n "${NVIM_CLJ_DOCKER_ARGS:-}" ]; then RUN+=(${NVIM_CLJ_DOCKER_ARGS}); fi
 
-RUN+=("$NVIM_CLJ_IMAGE")
+RUN+=("$IMAGE")
 case "$MODE" in
   shell) RUN+=(--shell) ;;
   exec) RUN+=(--exec) ;;
@@ -381,17 +449,15 @@ fi
 ########################################################################
 # Make sure the image is there
 ########################################################################
-if [ "$PULL" = 1 ] || ! "$ENGINE" image inspect "$NVIM_CLJ_IMAGE" >/dev/null 2>&1; then
-  info "pulling $NVIM_CLJ_IMAGE"
-  if ! "$ENGINE" pull "$NVIM_CLJ_IMAGE" >&2; then
-    if [ -n "$REPO_DIR" ] && [ "${NVIM_CLJ_AUTO_BUILD:-1}" = 1 ]; then
-      info "pull failed; building $NVIM_CLJ_IMAGE from $REPO_DIR (one-time, a few minutes)"
-      # shellcheck disable=SC2086
-      "$ENGINE" build -t "$NVIM_CLJ_IMAGE" ${NVIM_CLJ_BUILD_ARGS:-} "$REPO_DIR" >&2
-    else
-      die "could not pull $NVIM_CLJ_IMAGE"
-    fi
+if [ "$DEV" = 1 ]; then
+  built=$("$ENGINE" image inspect --format '{{ index .Config.Labels "nvim-clj.inputs" }}' "$IMAGE" 2>/dev/null || true)
+  if [ "$built" != "$(build_inputs_hash)" ]; then
+    if [ -n "$built" ]; then info "build inputs changed since $IMAGE was built"; fi
+    build_local_image
   fi
+elif [ "$PULL" = 1 ] || ! "$ENGINE" image inspect "$IMAGE" >/dev/null 2>&1; then
+  info "pulling $IMAGE"
+  "$ENGINE" pull "$IMAGE" >&2 || die "could not pull $IMAGE"
 fi
 
 exec "$ENGINE" "${RUN[@]}"

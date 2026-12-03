@@ -1,22 +1,17 @@
 # nvim-clj
 
-A containerized Neovim distribution for Clojure. One command gives you a
-REPL-connected, LSP-powered, structurally-editing Clojure editor, with nothing
-installed on your machine except Docker or Podman.
+A containerized Neovim distribution for Clojure: a REPL-connected,
+LSP-powered, structurally-editing Clojure editor, with nothing installed on
+your machine except Docker or Podman.
 
 ```sh
-# Try it without installing anything (only Docker/Podman needed):
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/nvim-clj/nvim-clj/main/nvim-clj)" nvim-clj
-
-# Keep it:
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/nvim-clj/nvim-clj/main/nvim-clj)" nvim-clj --install
-nvim-clj src/my/app.clj
+git clone https://github.com/mcinglis/nvim-clj ~/src/nvim-clj
+~/src/nvim-clj/nvim-clj --install   # symlinks ~/.local/bin/nvim-clj -> the checkout
+cd ~/my-project && nvim-clj src/my/app.clj
 ```
 
-> **Image location.** The launcher defaults to `ghcr.io/nvim-clj/nvim-clj:latest`, which the
-> included CI workflow publishes for the repository owner. If you host it under another
-> name, change `NVIM_CLJ_IMAGE` at the top of `nvim-clj` (or export it). From a checkout,
-> the launcher builds the image itself when it cannot pull it.
+The first run builds the image from the checkout, which takes a few minutes.
+After that it starts in about a second. See [Working on nvim-clj](#working-on-nvim-clj).
 
 ## What you get
 
@@ -35,12 +30,16 @@ plugin is pinned to a tag or commit.
 
 ## Ways to run it
 
-| How | Needs | What happens |
+| How | Image | Needs |
 |---|---|---|
-| `bash -c "$(curl -fsSL …/nvim-clj)" nvim-clj` | Docker or Podman | Runs the launcher straight from the network, pulls the image and opens the editor. Nothing is written outside the caches below. |
-| `nvim-clj --install` then `nvim-clj [files]` | Docker or Podman | Same, with the launcher in `~/.local/bin`. |
-| `docker run --rm -it -v "$PWD:$PWD" -w "$PWD" ghcr.io/nvim-clj/nvim-clj` | Docker | The raw image, without the launcher's conveniences (uid mapping, caches, config). |
-| `nvim-clj --local` | git, curl; Java for JVM REPLs | No container. Uses `NVIM_APPNAME=nvim-clj`, so your own Neovim config is untouched. The first run installs any missing tools (Neovim included) into `~/.local/share/nvim-clj/tools` and bootstraps plugins in about 15 s. |
+| `nvim-clj`, symlinked to a checkout (`--install`), or `./nvim-clj` in it | `nvim-clj:local`, built from the checkout and rebuilt when needed; the checkout's `config/` is used live | Docker or Podman |
+| `bash -c "$(curl -fsSL https://raw.githubusercontent.com/mcinglis/nvim-clj/main/nvim-clj)" nvim-clj`, or a copy of the script | `ghcr.io/mcinglis/nvim-clj:latest`, pulled (CI publishes it from `main`) | Docker or Podman |
+| `docker run --rm -it -v "$PWD:$PWD" -w "$PWD" ghcr.io/mcinglis/nvim-clj` | as above, without the launcher's uid mapping, caches and config | Docker |
+| `nvim-clj --local` | none: uses `NVIM_APPNAME=nvim-clj` and the checkout's `config/`; the first run installs missing tools (Neovim included) into `~/.local/share/nvim-clj/tools` and bootstraps plugins in about 15 s | git, curl; Java for JVM REPLs |
+
+`NVIM_CLJ_IMAGE` overrides the choice. For example,
+`NVIM_CLJ_IMAGE=ghcr.io/mcinglis/nvim-clj nvim-clj` runs the published image
+from a checkout.
 
 What the launcher does for you:
 
@@ -67,8 +66,8 @@ What the launcher does for you:
   `--network none`.
 
 Other launcher commands: `--shell`, `--exec CMD…` (e.g. `--exec clojure -M:test`),
-`--doctor`, `--version`, `--pull`, `--build`, `--print` (show the
-`docker run` command). `--local` combines with `--doctor`, `--version`, `--shell`
+`--doctor`, `--version`, `--build` (rebuild the local image now), `--pull`
+(published image only), `--print` (show the `docker run` command). `--local` combines with `--doctor`, `--version`, `--shell`
 and `--exec`. Run `nvim-clj --help` for the environment variables.
 
 ## Using it
@@ -133,11 +132,13 @@ vim.g.nvim_clj_paredit = false
 vim.g['conjure#mapping#doc_word'] = { 'K' } -- any Conjure option
 ```
 
-To change the image itself, use build args: `EXTRA_APT_PACKAGES="nodejs npm"`
-adds shadow-cljs support, `JDK_PACKAGE=openjdk-25-jdk-headless` swaps the JDK,
-and `PARSER_SOURCE=git` is for proxies that block GitHub archive downloads.
-For a TLS-intercepting proxy, drop its CA into `docker/certs/*.crt` before
-building.
+To change what goes into the image, pass build args through
+`NVIM_CLJ_BUILD_ARGS` (or edit the Dockerfile in your checkout):
+`--build-arg EXTRA_APT_PACKAGES="nodejs npm"` adds shadow-cljs support,
+`--build-arg JDK_PACKAGE=openjdk-25-jdk-headless` swaps the JDK, and
+`--build-arg PARSER_SOURCE=git` is for proxies that block GitHub archive
+downloads. For a TLS-intercepting proxy, drop its CA into `docker/certs/*.crt`
+(git-ignored).
 
 ## Design notes: lessons from other distributions
 
@@ -167,17 +168,33 @@ Other decisions:
   never cleaned up: Conjure kept a stale `.nrepl-port` and never started a new
   REPL. `clojure.lua` defines the missing function (tested in both directions).
 
-## Development and tests
+## Working on nvim-clj
+
+Run it from your checkout (`nvim-clj --install` once, or `make install`). How
+each kind of change reaches the editor:
+
+| You change | Takes effect | Why |
+|---|---|---|
+| Neovim config (`config/**/*.lua`, `config/lsp/`) | next start of `nvim-clj` | the checkout's `config/` is mounted over the image's, read-write |
+| the plugin list (`config/lua/nvim_clj/plugins.lua`) | next start: the image is rebuilt with the plugin installed, and `vim.pack` records it in your `config/nvim-pack-lock.json`, ready to commit | plugins are baked into the image |
+| `Dockerfile`, `versions.env`, `scripts/install-tools.sh`, `docker/`, parser list, `bake.lua` | next start: the image is rebuilt | `nvim-clj` hashes these files and compares the hash to a label on `nvim-clj:local` |
+| the launcher (`nvim-clj`) | immediately | `~/.local/bin/nvim-clj` is a symlink to it |
+
+`./nvim-clj --build` forces a rebuild, and `--print` shows the exact
+`docker run` command. Rebuilds reuse Docker's layer cache, so changing the
+plugin list costs about a minute, not a full build.
+
+Tests:
 
 ```sh
 make lint            # shellcheck
-make test-launcher   # 34 launcher tests against a fake docker/podman
+make test-launcher   # 41 launcher tests against a fake docker/podman
 make test-install    # checksum enforcement of the installer
+make test-image      # 25-test integration suite in nvim-clj:local, with your config/
+make e2e             # real container: uid mapping, persisted state, offline start,
+                     # external REPL, the checkout workflow above, tmux-driven TUI
 make test-local      # --local from an empty $HOME, then the integration suite
-make image           # docker build
-make test-image      # 25-test integration suite inside the image
-make e2e             # uid mapping, persisted state, offline start, external REPL, tmux-driven TUI
-make checksums       # after bumping versions.env
+make checksums       # after bumping a version in versions.env
 ```
 
 The integration suite (`test/nvim/run.lua`) runs inside the fully loaded
@@ -186,4 +203,5 @@ paredit edits, clojure-lsp (attach, diagnostics, go-to-definition, formatting,
 clean-ns), Conjure evaluation against the babashka auto-REPL, `:CljJackIn` end
 to end, the Conjure fix, user overrides and the health report. The JVM
 jack-in test downloads from Maven Central, so it only runs with
-`NVIM_CLJ_TEST_JVM=1`, which CI sets.
+`NVIM_CLJ_TEST_JVM=1`, which CI sets. CI (`.github/workflows/ci.yml`) runs
+everything and publishes `ghcr.io/mcinglis/nvim-clj:latest` from `main`.

@@ -40,6 +40,31 @@ if vim.fn.exists('*ConjureProcessOnExit') == 0 then
   ]])
 end
 
+-- Conjure starts every REPL log buffer with a "; Sponsored by @<name> ❤"
+-- line, which the HUD shows after evaluations; Conjure has no option for it.
+-- Remove it unless vim.g.nvim_clj_conjure_sponsor_line = true.
+local function strip_sponsor_line(buf)
+  if not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  local first = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or ''
+  if first:match('^%S*%s*Sponsored by @') then
+    vim.api.nvim_buf_set_lines(buf, 0, 1, false, {})
+  end
+end
+vim.api.nvim_create_autocmd({ 'BufAdd', 'BufNew', 'BufNewFile', 'BufReadPost' }, {
+  group = vim.api.nvim_create_augroup('nvim_clj_conjure_log', { clear = true }),
+  pattern = '*conjure-log-*',
+  callback = function(ev)
+    if vim.g.nvim_clj_conjure_sponsor_line ~= true then
+      -- Conjure writes the line right after creating the buffer.
+      vim.schedule(function()
+        strip_sponsor_line(ev.buf)
+      end)
+    end
+  end,
+})
+
 local project_markers = { 'deps.edn', 'project.clj', 'shadow-cljs.edn' }
 
 local group = vim.api.nvim_create_augroup('nvim_clj_clojure', { clear = true })

@@ -16,6 +16,7 @@
 --   vim.g.nvim_clj_parsers           = { 'clojure', ... }
 --   vim.g.nvim_clj_lsp_autocomplete  = false
 --   vim.g.nvim_clj_paredit           = false
+--   vim.g.nvim_clj_conjure_sponsor_line = true  -- keep Conjure's sponsor line
 --   vim.g.nvim_clj_jackin_aliases    = ':dev:test'
 local M = {}
 

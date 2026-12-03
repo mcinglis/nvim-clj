@@ -405,6 +405,16 @@ test('Conjure auto-starts a babashka nREPL and evaluates code', function()
   -- Conjure's REPL-backed doc/definition live under <localleader>; K/gd stay LSP.
   ok(vim.fn.maparg('<localleader>K', 'n') ~= '', ',K (Conjure doc) not mapped')
   ok(vim.fn.maparg('<localleader>ee', 'n') ~= '', ',ee (eval form) not mapped')
+  -- Conjure's "Sponsored by @..." log line is removed (shown in the HUD otherwise).
+  local log_bufs = vim.tbl_filter(function(b)
+    return vim.api.nvim_buf_get_name(b):match('conjure%-log') ~= nil
+  end, vim.api.nvim_list_bufs())
+  ok(#log_bufs > 0, 'no Conjure log buffer')
+  for _, b in ipairs(log_bufs) do
+    local text = table.concat(lines(b), '\n')
+    ok(not text:find('Sponsored by @', 1, true), 'sponsor line in the Conjure log:\n' .. text)
+    ok(text:find('42', 1, true), 'eval result missing from the Conjure log:\n' .. text)
+  end
 end)
 
 test('a killed auto REPL is cleaned up (Conjure on_exit shim)', function()

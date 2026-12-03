@@ -134,6 +134,7 @@ vim.g.nvim_clj_nerd_font = true             -- icons (env NVIM_CLJ_NERD_FONT=1)
 vim.g.nvim_clj_jackin_aliases = ':dev:test' -- default aliases for :CljJackIn
 vim.g.nvim_clj_lsp_autocomplete = false     -- no completion popup while typing
 vim.g.nvim_clj_paredit = false
+vim.g.nvim_clj_conjure_sponsor_line = true -- keep Conjure's "Sponsored by" log line
 vim.g['conjure#mapping#doc_word'] = { 'K' } -- any Conjure option
 ```
 

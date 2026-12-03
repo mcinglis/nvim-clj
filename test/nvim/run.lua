@@ -471,9 +471,19 @@ test(':CljJackIn deps starts a JVM nREPL with cider-nrepl (needs Maven Central)'
   local jacked = false
   vim.api.nvim_create_autocmd('User', { pattern = 'NvimCljJackedIn', once = true, callback = function() jacked = true end })
   vim.cmd('CljJackIn')
-  wait_for(600000, function()
-    return jacked
-  end, 'JVM REPL to start')
+  local server_buf = jackin.state.buf
+  ok(jackin.state.job, 'no server job started')
+  -- Stop waiting as soon as the server exits, and show what it printed.
+  vim.wait(600000, function()
+    return jacked or jackin.state.job == nil
+  end, 200)
+  if not jacked then
+    local out = server_buf and vim.api.nvim_buf_is_valid(server_buf) and lines(server_buf) or {}
+    error(('JVM REPL did not start (%s); server output:\n%s'):format(
+      jackin.state.job and 'timed out' or 'server exited',
+      table.concat(vim.tbl_filter(function(l) return l ~= '' end, out), '\n')
+    ))
+  end
   eq('"Hello, Clojure!"', conjure_eval(buf, '(do (require (quote app.core)) (app.core/greet "clojure"))', 120000))
   vim.cmd('CljJackOut')
   wait_for(30000, function()
